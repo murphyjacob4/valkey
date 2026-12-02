@@ -5700,3 +5700,72 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
         }
     }
 }
+
+# Replicas must preserve expired-but-unreaped volatile hash fields during RESP
+# BGREWRITEAOF and reload so they remain consistent with the primary.
+start_server {tags {"hashexpire aof repl needs:debug external:skip"}} {
+    start_server {overrides {appendonly yes aof-use-rdb-preamble no auto-aof-rewrite-percentage 0}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        $primary debug set-active-expire 0
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 50 100 {
+            [s 0 master_link_status] eq {up}
+        } else {
+            fail "Replication not started."
+        }
+
+        foreach {encoding max_entries} {listpack 128 hashtable 0} {
+            test "Replica RESP BGREWRITEAOF preserves expired volatile hash fields - $encoding" {
+                $primary flushall
+                $primary config set hash-max-listpack-entries $max_entries
+                $replica config set hash-max-listpack-entries $max_entries
+
+                $primary hset mixed persist vp
+                $primary hsetex mixed PX 100000 FIELDS 1 live vl
+                $primary hsetex mixed PX 10 FIELDS 1 expired ve
+                $primary hsetex only_expired PX 10 FIELDS 1 expired ve2
+
+                wait_for_ofs_sync $primary $replica
+
+                wait_for_condition 50 50 {
+                    [$primary hexists mixed expired] == 0 &&
+                    [$primary hexists only_expired expired] == 0 &&
+                    [$replica hexists mixed expired] == 0 &&
+                    [$replica hexists only_expired expired] == 0
+                } else {
+                    fail "Hash fields did not expire"
+                }
+
+                assert_equal $encoding [$primary object encoding mixed]
+                assert_equal $encoding [$replica object encoding mixed]
+                assert_equal 3 [$primary hlen mixed]
+                assert_equal 3 [$replica hlen mixed]
+                assert_equal 1 [$primary hlen only_expired]
+                assert_equal 1 [$replica hlen only_expired]
+
+                set digest_before [$primary debug digest]
+                assert_equal $digest_before [$replica debug digest]
+
+                $replica bgrewriteaof
+                waitForBgrewriteaof $replica
+                $replica debug loadaof
+
+                assert_equal 3 [$replica hlen mixed]
+                assert_equal 1 [$replica exists only_expired]
+                assert_equal 1 [$replica hlen only_expired]
+                assert_equal vp [$replica hget mixed persist]
+                assert_equal vl [$replica hget mixed live]
+                assert_morethan [$replica hpttl mixed FIELDS 1 live] 0
+                assert_equal {} [$replica hget mixed expired]
+                assert_equal -2 [$replica hpttl mixed FIELDS 1 expired]
+                assert_equal {} [$replica hget only_expired expired]
+                assert_equal -2 [$replica hpttl only_expired FIELDS 1 expired]
+                assert_equal $digest_before [$replica debug digest]
+            }
+        }
+    }
+}
