@@ -242,6 +242,11 @@ endif
 
 # Add TLS libraries if enabled
 ifeq ($(BUILD_TLS),yes)
+	TEST_CFLAGS += -DUSE_OPENSSL=1 -DBUILD_TLS_MODULE=0
+	ifneq ($(strip $(OPENSSL_PREFIX)),)
+		TEST_CFLAGS += -I$(OPENSSL_PREFIX)/include
+		LDFLAGS += -L$(OPENSSL_PREFIX)/lib
+	endif
 	LD_LIBS += $(TLS_LIBS)
 endif
 

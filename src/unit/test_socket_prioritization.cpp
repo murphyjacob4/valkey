@@ -126,10 +126,12 @@ class SocketPrioritizationTest : public ::testing::Test {
         server.syslog_enabled = 0;
 
         /* Initialize connection types registry ONCE */
-        static bool conn_types_initialized = false;
-        if (!conn_types_initialized) {
+        int saved_verbosity = server.verbosity;
+        server.verbosity = LL_NOTHING;
+        ConnectionType *ct = connectionByType(CONN_TYPE_SOCKET);
+        server.verbosity = saved_verbosity;
+        if (ct == NULL) {
             connTypeInitialize();
-            conn_types_initialized = true;
         }
 
         server.el = aeCreateEventLoop(1024);

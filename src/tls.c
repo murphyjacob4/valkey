@@ -1200,6 +1200,17 @@ static ConnectionType CT_TLS;
  *
  */
 
+typedef enum {
+    WANT_NONE = 0,
+    WANT_READ,
+    WANT_WRITE
+} WantIOType;
+
+typedef enum {
+    TLS_IO_READ = 1,
+    TLS_IO_WRITE
+} TLSIOType;
+
 #define TLS_CONN_FLAG_READ_WANT_WRITE (1 << 0)
 #define TLS_CONN_FLAG_WRITE_WANT_READ (1 << 1)
 #define TLS_CONN_FLAG_FD_SET (1 << 2)
@@ -1207,6 +1218,8 @@ static ConnectionType CT_TLS;
 #define TLS_CONN_FLAG_HAS_PENDING (1 << 4)
 #define TLS_CONN_FLAG_ACCEPT_ERROR (1 << 5)
 #define TLS_CONN_FLAG_ACCEPT_SUCCESS (1 << 6)
+#define TLS_CONN_FLAG_HANDSHAKE_WANT_READ (1 << 7)
+#define TLS_CONN_FLAG_HANDSHAKE_WANT_WRITE (1 << 8)
 
 typedef struct tls_connection {
     connection c;
@@ -1281,22 +1294,22 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
 static void tlsEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask);
 static void updateSSLEvent(tls_connection *conn);
 
-static void clearTLSWantFlags(tls_connection *conn) {
-    conn->flags &= ~(TLS_CONN_FLAG_WRITE_WANT_READ | TLS_CONN_FLAG_READ_WANT_WRITE);
-}
-
-/* Process the return code received from OpenSSL>
- * Update the conn flags with the WANT_READ/WANT_WRITE flags.
+/* Process the return code received from OpenSSL.
+ * Update the want parameter with expected I/O.
  * Update the connection's error state if a real error has occurred.
  * Returns an SSL error code, or 0 if no further handling is required.
  */
-static int handleSSLReturnCode(tls_connection *conn, int ret_value) {
-    clearTLSWantFlags(conn);
+static int handleSSLReturnCode(tls_connection *conn, int ret_value, WantIOType *want) {
+    if (want) *want = WANT_NONE;
     if (ret_value <= 0) {
         int ssl_err = SSL_get_error(conn->ssl, ret_value);
         switch (ssl_err) {
-        case SSL_ERROR_WANT_WRITE: conn->flags |= TLS_CONN_FLAG_READ_WANT_WRITE; return 0;
-        case SSL_ERROR_WANT_READ: conn->flags |= TLS_CONN_FLAG_WRITE_WANT_READ; return 0;
+        case SSL_ERROR_WANT_WRITE:
+            if (want) *want = WANT_WRITE;
+            return 0;
+        case SSL_ERROR_WANT_READ:
+            if (want) *want = WANT_READ;
+            return 0;
         case SSL_ERROR_SYSCALL:
             conn->c.last_errno = errno;
             if (conn->ssl_error) zfree(conn->ssl_error);
@@ -1316,12 +1329,12 @@ static int handleSSLReturnCode(tls_connection *conn, int ret_value) {
 
 /* Handle OpenSSL return code following SSL_write() or SSL_read():
  *
- * - Updates conn state and last_errno.
+ * - Updates conn state, cross-direction WANT flags, and last_errno.
  * - If update_event is nonzero, calls updateSSLEvent() when necessary.
  *
  * Returns ret_value, or -1 on error or dropped connection.
  */
-static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update_event) {
+static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update_event, TLSIOType io_type) {
     /* If system call was interrupted, there's no need to go through the full
      * OpenSSL error handling and just report this for the caller to retry the
      * operation.
@@ -1331,9 +1344,19 @@ static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update
         return -1;
     }
 
+    int want_flag = (io_type == TLS_IO_READ) ? TLS_CONN_FLAG_READ_WANT_WRITE : TLS_CONN_FLAG_WRITE_WANT_READ;
+    int had_want_flag = conn->flags & want_flag;
+    conn->flags &= ~want_flag;
+
     if (ret_value <= 0) {
+        WantIOType want = WANT_NONE;
         int ssl_err;
-        if (!(ssl_err = handleSSLReturnCode(conn, ret_value))) {
+        if (!(ssl_err = handleSSLReturnCode(conn, ret_value, &want))) {
+            if (io_type == TLS_IO_READ && want == WANT_WRITE) {
+                conn->flags |= TLS_CONN_FLAG_READ_WANT_WRITE;
+            } else if (io_type == TLS_IO_WRITE && want == WANT_READ) {
+                conn->flags |= TLS_CONN_FLAG_WRITE_WANT_READ;
+            }
             if (update_event) updateSSLEvent(conn);
             errno = EAGAIN;
             return -1;
@@ -1348,22 +1371,29 @@ static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update
         }
     }
 
+    if (had_want_flag && update_event) updateSSLEvent(conn);
     return ret_value;
 }
 
-static void registerSSLEvent(tls_connection *conn) {
+static void registerSSLEvent(tls_connection *conn, WantIOType want) {
     int priority_flag = connGetAEPriorityFlag(&conn->c);
     int mask = aeGetFileEvents(server.el, conn->c.fd);
     bool priority_changed = ((mask & AE_HIGH_PRIORITY) != (priority_flag & AE_HIGH_PRIORITY));
 
-    if (conn->flags & TLS_CONN_FLAG_WRITE_WANT_READ) {
+    switch (want) {
+    case WANT_READ:
         if (mask & AE_WRITABLE) aeDeleteFileEvent(server.el, conn->c.fd, AE_WRITABLE);
-        if (!(mask & AE_READABLE) || priority_changed) aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE | priority_flag, tlsEventHandler, conn);
-    } else if (conn->flags & TLS_CONN_FLAG_READ_WANT_WRITE) {
+        if (!(mask & AE_READABLE) || priority_changed)
+            aeCreateFileEvent(server.el, conn->c.fd, AE_READABLE | priority_flag, tlsEventHandler, conn);
+        break;
+    case WANT_WRITE:
         if (mask & AE_READABLE) aeDeleteFileEvent(server.el, conn->c.fd, AE_READABLE);
-        if (!(mask & AE_WRITABLE) || priority_changed) aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE | priority_flag, tlsEventHandler, conn);
-    } else {
+        if (!(mask & AE_WRITABLE) || priority_changed)
+            aeCreateFileEvent(server.el, conn->c.fd, AE_WRITABLE | priority_flag, tlsEventHandler, conn);
+        break;
+    default:
         serverAssert(0);
+        break;
     }
 }
 
@@ -1425,7 +1455,13 @@ static int TLSHandleAcceptResult(tls_connection *conn, int call_handler_on_error
         if (!call_handler_on_error) return C_ERR;
     } else {
         /* Still pending accept */
-        registerSSLEvent(conn);
+        WantIOType want = WANT_NONE;
+        if (conn->flags & TLS_CONN_FLAG_HANDSHAKE_WANT_READ) {
+            want = WANT_READ;
+        } else if (conn->flags & TLS_CONN_FLAG_HANDSHAKE_WANT_WRITE) {
+            want = WANT_WRITE;
+        }
+        registerSSLEvent(conn, want);
         return C_OK;
     }
 
@@ -1600,12 +1636,20 @@ user *tlsGetPeerUser(connection *conn_, sds *cert_username) {
 
 static void TLSAccept(void *_conn) {
     tls_connection *conn = (tls_connection *)_conn;
+    conn->flags &= ~(TLS_CONN_FLAG_HANDSHAKE_WANT_READ | TLS_CONN_FLAG_HANDSHAKE_WANT_WRITE);
     ERR_clear_error();
     int ret = SSL_accept(conn->ssl);
     if (ret > 0) {
         conn->flags |= TLS_CONN_FLAG_ACCEPT_SUCCESS;
-    } else if (handleSSLReturnCode(conn, ret)) {
-        conn->flags |= TLS_CONN_FLAG_ACCEPT_ERROR;
+    } else {
+        WantIOType want = WANT_NONE;
+        if (handleSSLReturnCode(conn, ret, &want)) {
+            conn->flags |= TLS_CONN_FLAG_ACCEPT_ERROR;
+        } else if (want == WANT_READ) {
+            conn->flags |= TLS_CONN_FLAG_HANDSHAKE_WANT_READ;
+        } else if (want == WANT_WRITE) {
+            conn->flags |= TLS_CONN_FLAG_HANDSHAKE_WANT_WRITE;
+        }
     }
 }
 
@@ -1626,8 +1670,9 @@ static void tlsHandleEvent(tls_connection *conn, int mask) {
             }
             ret = SSL_connect(conn->ssl);
             if (ret <= 0) {
-                if (!handleSSLReturnCode(conn, ret)) {
-                    registerSSLEvent(conn);
+                WantIOType want = WANT_NONE;
+                if (!handleSSLReturnCode(conn, ret, &want)) {
+                    registerSSLEvent(conn, want);
                     /* Avoid hitting UpdateSSLEvent, which knows nothing
                      * of what SSL_connect() wants and instead looks at our
                      * R/W handlers.
@@ -1834,8 +1879,7 @@ static int connTLSWrite(connection *conn_, const void *data, size_t data_len) {
     if (conn->c.state != CONN_STATE_CONNECTED) return -1;
     if (server.debug_force_tls_write_error) {
         conn->last_failed_write_data_len = data_len;
-        conn->flags &= ~(TLS_CONN_FLAG_WRITE_WANT_READ | TLS_CONN_FLAG_READ_WANT_WRITE);
-        conn->flags |= TLS_CONN_FLAG_READ_WANT_WRITE;
+        conn->flags &= ~TLS_CONN_FLAG_WRITE_WANT_READ;
         updateSSLEvent(conn);
         errno = EAGAIN;
         return -1;
@@ -1853,7 +1897,7 @@ static int connTLSWrite(connection *conn_, const void *data, size_t data_len) {
     }
     ret = SSL_write(conn->ssl, data, data_len);
     conn->last_failed_write_data_len = ret <= 0 ? data_len : 0;
-    return updateStateAfterSSLIO(conn, ret, 1);
+    return updateStateAfterSSLIO(conn, ret, 1, TLS_IO_WRITE);
 }
 
 static int connTLSWritev(connection *conn_, const struct iovec *iov, int iovcnt) {
@@ -1925,7 +1969,7 @@ static int connTLSRead(connection *conn_, void *buf, size_t buf_len) {
     ERR_clear_error();
     ret = SSL_read(conn->ssl, buf, buf_len);
     updateSSLPendingFlag(conn);
-    return updateStateAfterSSLIO(conn, ret, 1);
+    return updateStateAfterSSLIO(conn, ret, 1, TLS_IO_READ);
 }
 
 static const char *connTLSGetLastError(connection *conn_) {
@@ -1999,7 +2043,7 @@ static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long
     SSL_clear_mode(conn->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
     ERR_clear_error();
     int ret = SSL_write(conn->ssl, ptr, size);
-    ret = updateStateAfterSSLIO(conn, ret, 0);
+    ret = updateStateAfterSSLIO(conn, ret, 0, TLS_IO_WRITE);
     SSL_set_mode(conn->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
     if (!blocking) {
         unsetBlockingTimeout(conn);
@@ -2018,7 +2062,7 @@ static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long 
     ERR_clear_error();
     int ret = SSL_read(conn->ssl, ptr, size);
     updateSSLPendingFlag(conn);
-    ret = updateStateAfterSSLIO(conn, ret, 0);
+    ret = updateStateAfterSSLIO(conn, ret, 0, TLS_IO_READ);
     if (!blocking) {
         unsetBlockingTimeout(conn);
     }
@@ -2043,7 +2087,7 @@ static ssize_t connTLSSyncReadLine(connection *conn_, char *ptr, ssize_t size, l
         ERR_clear_error();
         int ret = SSL_read(conn->ssl, &c, 1);
         updateSSLPendingFlag(conn);
-        ret = updateStateAfterSSLIO(conn, ret, 0);
+        ret = updateStateAfterSSLIO(conn, ret, 0, TLS_IO_READ);
         if (ret <= 0) {
             nread = -1;
             goto exit;
