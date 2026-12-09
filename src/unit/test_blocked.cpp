@@ -31,16 +31,26 @@ class BlockedInuseTest : public ::testing::Test {
 
     void SetUp() override {
         server.unblocked_clients = listCreate();
+        server.postponed_clients = listCreate();
+        server.clients_timeout_table = raxNew();
         ASSERT_EQ(server.blocked_clients_by_type[BLOCKED_INUSE], 0u);
+        ASSERT_EQ(server.blocked_clients_by_type[BLOCKED_POSTPONE], 0u);
         ASSERT_EQ(getBlockInUseKeyCount(), 0);
     }
 
     void TearDown() override {
         ASSERT_EQ(server.blocked_clients_by_type[BLOCKED_INUSE], 0u);
+        ASSERT_EQ(server.blocked_clients_by_type[BLOCKED_POSTPONE], 0u);
         ASSERT_EQ(getBlockInUseKeyCount(), 0);
         ASSERT_EQ(listLength(server.unblocked_clients), 0UL);
+        ASSERT_EQ(listLength(server.postponed_clients), 0UL);
+        ASSERT_EQ(raxSize(server.clients_timeout_table), 0UL);
         listRelease(server.unblocked_clients);
         server.unblocked_clients = NULL;
+        listRelease(server.postponed_clients);
+        server.postponed_clients = NULL;
+        raxFree(server.clients_timeout_table);
+        server.clients_timeout_table = NULL;
     }
 
 
@@ -127,6 +137,8 @@ TEST_F(BlockedInuseTest, blockClientClearsLeftoverTimeout) {
 
     blockClientInUseOnKeys(c, 1, keys);
     EXPECT_EQ(c->bstate->timeout, 0);
+    EXPECT_EQ(c->flag.in_to_table, 0u);
+    EXPECT_EQ(raxSize(server.clients_timeout_table), 0UL);
 
     unblockClientsInUseOnKey(key);
     EXPECT_CALL(mock, processPendingCommandAndInputBuffer(c)).WillOnce(Return(C_OK));
@@ -134,6 +146,58 @@ TEST_F(BlockedInuseTest, blockClientClearsLeftoverTimeout) {
     processUnblockedClients();
 
     decrRefCount(key);
+    freeFakeClient(c);
+}
+
+TEST_F(BlockedInuseTest, blockClientPreservesTimeoutWhenReexecuting) {
+    client *c = createFakeClient(1);
+    initClientBlockingState(c);
+    c->flag.reexecuting_command = 1;
+    c->bstate->timeout = 1000;
+    robj *key = createObject(OBJ_STRING, sdsnew("foo"));
+    robj *keys[] = {key};
+
+    blockClientInUseOnKeys(c, 1, keys);
+    EXPECT_EQ(c->bstate->timeout, 1000);
+    EXPECT_EQ(c->flag.reexecuting_command, 1u);
+    EXPECT_EQ(c->flag.in_to_table, 0u);
+    EXPECT_EQ(raxSize(server.clients_timeout_table), 0UL);
+
+    unblockClientsInUseOnKey(key);
+    EXPECT_EQ(c->bstate->timeout, 1000);
+    EXPECT_EQ(c->flag.reexecuting_command, 1u);
+    EXPECT_CALL(mock, processPendingCommandAndInputBuffer(c)).WillOnce(Return(C_OK));
+    EXPECT_CALL(mock, beforeNextClient(c)).Times(1);
+    processUnblockedClients();
+
+    decrRefCount(key);
+    freeFakeClient(c);
+}
+
+TEST_F(BlockedInuseTest, blockPostponeClientTimeoutHandling) {
+    client *c = createFakeClient(1);
+    initClientBlockingState(c);
+
+    /* Non-reexecuting command clears leftover timeout. */
+    c->bstate->timeout = 1000;
+    blockPostponeClient(c);
+    EXPECT_EQ(c->bstate->timeout, 0);
+    EXPECT_EQ(c->flag.in_to_table, 0u);
+    EXPECT_EQ(raxSize(server.clients_timeout_table), 0UL);
+    unblockClient(c, 0);
+
+    /* Re-executing command preserves timeout without adding to timeout table. */
+    c->flag.reexecuting_command = 1;
+    c->bstate->timeout = 2000;
+    blockPostponeClient(c);
+    EXPECT_EQ(c->bstate->timeout, 2000);
+    EXPECT_EQ(c->flag.reexecuting_command, 1u);
+    EXPECT_EQ(c->flag.in_to_table, 0u);
+    EXPECT_EQ(raxSize(server.clients_timeout_table), 0UL);
+    unblockClient(c, 0);
+    EXPECT_EQ(c->bstate->timeout, 2000);
+    EXPECT_EQ(c->flag.reexecuting_command, 1u);
+
     freeFakeClient(c);
 }
 

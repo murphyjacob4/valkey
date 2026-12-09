@@ -3854,6 +3854,7 @@ void resetClient(client *c) {
     c->net_input_bytes_curr_cmd = 0;
     c->slot = -1;
     c->flag.executing_command = 0;
+    c->flag.reexecuting_command = 0;
     c->flag.replication_done = 0;
     c->flag.buffered_reply = 0;
     c->flag.keyspace_notified = 0;

@@ -115,7 +115,10 @@ void blockClient(client *c, int btype) {
     if (!c->flag.module)
         server.blocked_clients++; /* We count blocked client stats on regular clients and not on module clients */
     server.blocked_clients_by_type[btype]++;
-    addClientToTimeoutTable(c);
+    /* Internal/transient block types do not time out directly, even when
+     * preserving an outer command's bstate->timeout while re-executing. */
+    if (btype != BLOCKED_INUSE && btype != BLOCKED_POSTPONE && btype != BLOCKED_SHUTDOWN)
+        addClientToTimeoutTable(c);
 }
 
 /* Usually when a client is unblocked due to being blocked while processing some command
@@ -716,7 +719,9 @@ void blockClientForReplicaAck(client *c, mstime_t timeout, long long offset, int
  * when the it is ready to accept them. */
 void blockPostponeClient(client *c) {
     initClientBlockingState(c);
-    c->bstate->timeout = 0;
+    if (!c->flag.reexecuting_command) {
+        c->bstate->timeout = 0;
+    }
     blockClient(c, BLOCKED_POSTPONE);
     listAddNodeTail(server.postponed_clients, c);
     serverAssert(c->bstate->postponed_list_node == NULL);
@@ -777,8 +782,9 @@ static void unblockClientOnKey(client *c, robj *key) {
         }
         exitExecutionUnit();
         afterCommand(c);
-        /* Clear the reexecuting_command flag after the proc is executed. */
-        c->flag.reexecuting_command = 0;
+        /* Note: reexecuting_command is cleared in resetClient() once the command
+         * finishes, so it stays set if the client is transiently re-blocked
+         * (e.g. BLOCKED_INUSE or BLOCKED_POSTPONE) before the command completes. */
         server.current_client = old_client;
     }
 }
@@ -934,7 +940,9 @@ void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]) {
     if (!inuse_key_to_clients) inuse_key_to_clients = hashtableCreate(&keyToClientsHashtableType);
 
     initClientBlockingState(c);
-    c->bstate->timeout = 0;
+    if (!c->flag.reexecuting_command) {
+        c->bstate->timeout = 0;
+    }
     serverAssert(dictSize(c->bstate->keys) == 0);
 
     for (int i = 0; i < num_keys; ++i) {

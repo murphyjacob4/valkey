@@ -2498,4 +2498,242 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
         $rd2 close
     }
 
+    test "BLPOP woken during MULTI CLIENT PAUSE is logged once by MONITOR" {
+        r del mylist{t}
+        r del after_pause_blpop{t}
+        set mon [valkey_deferring_client]
+        set bc [valkey_deferring_client]
+        test_defer [list catch [list r del mylist{t}]]
+        test_defer [list catch [list r del after_pause_blpop{t}]]
+        test_defer [list catch [list $mon close]]
+        test_defer [list catch [list $bc close]]
+        test_defer [list catch [list r client unpause]]
+
+        $mon monitor
+        assert_equal {OK} [$mon read]
+
+        set timeout_s [expr {$::valgrind ? 30 : 10}]
+        $bc blpop mylist{t} $timeout_s
+        wait_for_blocked_clients_count 1
+        assert_equal 1 [s clients_in_timeout_table]
+
+        # Pause writes and wake the blocked client in the same transaction so
+        # unblockClientOnKey() runs right after EXEC activates the pause and
+        # re-blocks bc in BLOCKED_POSTPONE.
+        r multi
+        r client pause 10000 write
+        r lpush mylist{t} woken
+        r exec
+
+        set clients_info [r info clients]
+        assert_equal 1 [getInfoProperty $clients_info blocked_clients]
+        assert_equal 0 [getInfoProperty $clients_info clients_in_timeout_table]
+
+        r client unpause
+        assert_equal {mylist{t} woken} [$bc read]
+        wait_for_blocked_clients_count 0
+
+        r set after_pause_blpop{t} ok
+        set blpop_count 0
+        while {1} {
+            set line [$mon read]
+            if {[string match {*"blpop"*} $line]} {
+                incr blpop_count
+            }
+            if {[string match {*"set"*"after_pause_blpop{t}"*} $line]} {
+                break
+            }
+        }
+        assert_equal 1 $blpop_count
+    }
+
 } ;# stop servers
+
+start_server {
+    tags {"list external:skip"}
+    overrides {
+        forkless-infrastructure-enabled yes
+        forkless-policy prefer-forkless
+        save ""
+    }
+} {
+    test "BLMOVE woken during forkless save and re-blocked in-use is logged once by MONITOR" {
+        r flushdb
+        r rpush dst{t} existing
+
+        set mon [valkey_deferring_client]
+        set bc [valkey_deferring_client]
+        test_defer [list catch [list $mon close]]
+        test_defer [list catch [list $bc close]]
+        test_defer [list catch [list waitForBgsave r]]
+
+        $mon monitor
+        assert_equal {OK} [$mon read]
+
+        set timeout_s [expr {$::valgrind ? 30 : 10}]
+        $bc blmove src{t} dst{t} right left $timeout_s
+        wait_for_blocked_clients_count 1
+        assert_equal 1 [s clients_in_timeout_table]
+
+        # Hold dst{t} in-use during forkless BGSAVE.
+        set delay_us [expr {$::valgrind ? 8000000 : 3000000}]
+        test_config_set r rdb-key-save-delay $delay_us
+        r bgsave
+        wait_for_condition 50 10 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+        assert_equal {forkless} [s rdb_current_bgsave_type]
+
+        # Wake bc; unblockClientOnKey re-blocks it in BLOCKED_INUSE on dst{t}.
+        # While in BLOCKED_INUSE, blocked_clients stays 1 and clients_in_timeout_table drops to 0.
+        r lpush src{t} woken
+        set clients_info [r info clients]
+        assert_equal 1 [getInfoProperty $clients_info blocked_clients]
+        assert_equal 0 [getInfoProperty $clients_info clients_in_timeout_table]
+
+        # Wait for the forkless save to release dst{t} and for BLMOVE to finish.
+        assert_equal {woken} [$bc read]
+        wait_for_blocked_clients_count 0
+        waitForBgsave r
+
+        r set after_blmove{t} done
+        set blmove_count 0
+        while {1} {
+            set line [$mon read]
+            if {[string match {*"blmove"*} $line]} {
+                incr blmove_count
+            }
+            if {[string match {*"set"*"after_blmove{t}"*} $line]} {
+                break
+            }
+        }
+        assert_equal 1 $blmove_count
+        assert_equal {woken existing} [r lrange dst{t} 0 -1]
+
+        # Subsequent commands on the same client must still be logged to MONITOR.
+        $bc set next_cmd{t} ok
+        assert_equal {OK} [$bc read]
+        set seen_next 0
+        while {1} {
+            set line [$mon read]
+            if {[string match {*"set"*"next_cmd{t}"*} $line]} {
+                set seen_next 1
+                break
+            }
+        }
+        assert_equal 1 $seen_next
+    } {} {needs:save}
+
+    test "BLMOVE re-blocked in forkless BLOCKED_INUSE preserves timeout when re-blocked on empty source" {
+        r flushdb
+        r rpush dst{t} existing
+
+        set mon [valkey_deferring_client]
+        set bc [valkey_deferring_client]
+        test_defer [list catch [list $mon close]]
+        test_defer [list catch [list $bc close]]
+        test_defer [list catch [list waitForBgsave r]]
+
+        $mon monitor
+        assert_equal {OK} [$mon read]
+
+        set timeout_s [expr {$::valgrind ? 8 : 5}]
+        set delay_us [expr {$::valgrind ? 10000000 : 6500000}]
+        set max_post_bgsave_ms [expr {$::valgrind ? 5000 : 3000}]
+
+        $bc blmove src{t} dst{t} right left $timeout_s
+        wait_for_blocked_clients_count 1
+        assert_equal 1 [s clients_in_timeout_table]
+
+        # Hold dst{t} in-use past BLMOVE's original timeout.
+        test_config_set r rdb-key-save-delay $delay_us
+        r bgsave
+        wait_for_condition 50 10 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        # Wake bc into BLOCKED_INUSE, then consume src{t} before dst{t} is released.
+        r lpush src{t} woken
+        set clients_info [r info clients]
+        assert_equal 1 [getInfoProperty $clients_info blocked_clients]
+        assert_equal 0 [getInfoProperty $clients_info clients_in_timeout_table]
+        assert_equal {woken} [r lpop src{t}]
+
+        # Wait for forkless save to finish. The original timeout already elapsed
+        # while bc was in BLOCKED_INUSE, so once dst{t} is released and bc re-blocks
+        # on empty src{t}, it must time out promptly rather than resetting its
+        # timeout to a full timeout_s or hanging forever.
+        waitForBgsave r
+        set t_after_bgsave [clock milliseconds]
+        assert_equal {} [$bc read]
+        set elapsed_ms [expr {[clock milliseconds] - $t_after_bgsave}]
+        wait_for_blocked_clients_count 0
+        assert {$elapsed_ms < $max_post_bgsave_ms}
+
+        r set after_timeout{t} done
+        set blmove_count 0
+        while {1} {
+            set line [$mon read]
+            if {[string match {*"blmove"*} $line]} {
+                incr blmove_count
+            }
+            if {[string match {*"set"*"after_timeout{t}"*} $line]} {
+                break
+            }
+        }
+        assert_equal 1 $blmove_count
+    } {} {needs:save}
+
+    test "Direct BLMOVE hitting forkless BLOCKED_INUSE first logs once to MONITOR and honors timeout" {
+        r flushdb
+        r rpush dst{t} existing
+
+        set mon [valkey_deferring_client]
+        set bc [valkey_deferring_client]
+        test_defer [list catch [list $mon close]]
+        test_defer [list catch [list $bc close]]
+        test_defer [list catch [list waitForBgsave r]]
+
+        $mon monitor
+        assert_equal {OK} [$mon read]
+
+        set delay_us [expr {$::valgrind ? 8000000 : 3000000}]
+        test_config_set r rdb-key-save-delay $delay_us
+        r bgsave
+        wait_for_condition 50 10 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        # BLMOVE hits BLOCKED_INUSE directly before its proc has ever executed.
+        $bc blmove src{t} dst{t} right left 1
+        wait_for_blocked_clients_count 1
+        set clients_info [r info clients]
+        assert_equal 1 [getInfoProperty $clients_info blocked_clients]
+        assert_equal 0 [getInfoProperty $clients_info clients_in_timeout_table]
+
+        # After forkless save releases dst{t}, BLMOVE runs for the first time,
+        # blocks on empty src{t} with its 1s timeout, and times out cleanly.
+        waitForBgsave r
+        assert_equal {} [$bc read]
+        wait_for_blocked_clients_count 0
+
+        r set after_direct{t} done
+        set blmove_count 0
+        while {1} {
+            set line [$mon read]
+            if {[string match {*"blmove"*} $line]} {
+                incr blmove_count
+            }
+            if {[string match {*"set"*"after_direct{t}"*} $line]} {
+                break
+            }
+        }
+        assert_equal 1 $blmove_count
+    } {} {needs:save}
+}
