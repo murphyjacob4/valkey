@@ -4505,6 +4505,17 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
                 sendCurrentOffsetToReplica(replica);
                 /* Make sure repl traffic is appended to the replication backlog */
                 addRdbReplicaToPsyncWait(replica);
+                /* Stop reading from the rdb channel before making it blocking.
+                 * The fork child owns the socket for the transfer, and the
+                 * replica doesn't send anything on it after SYNC. With IO
+                 * threads, a readable event polled before SYNC was consumed
+                 * can still fire after this point, and readQueryFromClient
+                 * would then block the main thread in read() until the replica
+                 * closes the connection. The rdb channel client is freed once
+                 * the transfer ends, so the read handler isn't restored. */
+                waitForClientIO(replica);
+                connSetReadHandler(replica->conn, NULL);
+                connSetPostponeUpdateState(replica->conn, clientConnPostponeMaskFromIOState(replica));
                 /* Put the socket in blocking mode to simplify RDB transfer. */
                 connBlock(replica->conn);
             } else {

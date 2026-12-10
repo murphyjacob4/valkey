@@ -1257,6 +1257,57 @@ start_server {tags {"dual-channel-replication external:skip"}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]
+
+    $primary config set repl-diskless-sync yes
+    $primary config set dual-channel-replication-enabled yes
+    $primary config set repl-diskless-sync-delay 0
+
+    # Generating RDB will take 10s
+    $primary debug populate 1000 primary 1
+    $primary config set rdb-key-save-delay 10000
+
+    start_server {} {
+        set replica [srv 0 client]
+
+        $replica config set dual-channel-replication-enabled yes
+        test "Primary doesn't read from the rdb channel while the fork child writes to it" {
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [string match "*slave*,state=wait_bgsave*,type=rdb-channel*" [$primary info replication]] &&
+                [s -1 rdb_bgsave_in_progress] eq 1
+            } else {
+                fail "replica didn't start sync session in time"
+            }
+
+            # The socket is blocking during the transfer, so a stale readable
+            # event would block the main thread in read() if the read handler
+            # were still installed.
+            set rdb_channel_id [get_client_id_by_last_cmd $primary "sync"]
+            assert {$rdb_channel_id ne ""}
+            set rdb_channel_info [$primary client list id $rdb_channel_id]
+            assert {[regexp {events=(\S*)} $rdb_channel_info -> events]}
+            assert_no_match {*r*} $events
+
+            # The sync still completes, and the rdb channel client is freed.
+            wait_for_condition 500 100 {
+                [s 0 master_link_status] eq "up" &&
+                [string match {*replicas_waiting_psync:0*} [$primary info replication]]
+            } else {
+                fail "replica didn't finish sync"
+            }
+            wait_for_condition 50 100 {
+                [get_client_id_by_last_cmd $primary "sync"] eq ""
+            } else {
+                fail "rdb channel client wasn't freed"
+            }
+        }
+    }
+}
+
+start_server {tags {"dual-channel-replication external:skip"}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
     set loglines [count_log_lines 0]
 
     $primary config set repl-diskless-sync yes
@@ -1924,9 +1975,19 @@ start_server {tags {"dual-channel-replication external:skip"}} {
         test_defer { catch {$rdb_chan close} }
         assert_equal "+OK" [$rdb_chan REPLCONF capa eof rdb-only 1 rdb-channel 1 listening-port 0]
 
+        # Clear repl_rdb_channel on this client while it is still tracked in replicas_waiting_psync.
+        # To observe that this change took effect we check for changes on `cmdstat_replconf`.
+        # The primary stops reading from the rdb channel once the fork starts, so
+        # REPLCONF rdb-channel 0 is pipelined with SYNC. It is processed from the
+        # same query buffer, right after SYNC adds the client to the wait set.
+        set replconf_before [replconf_calls $primary]
+        $rdb_chan write "SYNC\r\nREPLCONF rdb-channel 0\r\n"
+        $rdb_chan flush
+
         # SYNC returns the $ENDOFF line once the fork has admitted this client.
-        # The 4th field is the rdb client id we need.
-        set endoff_line [$rdb_chan SYNC]
+        # The 4th field is the rdb client id we need. The REPLCONF reply sits
+        # behind the RDB payload on this socket, so it isn't read here.
+        set endoff_line [$rdb_chan read]
         assert_match {$ENDOFF:*} $endoff_line
         set rdb_client_id [lindex [split $endoff_line " "] 3]
         assert {$rdb_client_id ne ""}
@@ -1938,12 +1999,6 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             fail "rdb-channel client was not added to replicas_waiting_psync"
         }
 
-        # Clear repl_rdb_channel on this client while it is still tracked in replicas_waiting_psync.
-        # To observe that this change took effect we check for changes on `cmdstat_replconf`.
-        set replconf_before [replconf_calls $primary]
-        # Deferred. The reply would sit behind the RDB payload on this socket, so it cannot be read here.
-        $rdb_chan deferred 1
-        $rdb_chan REPLCONF rdb-channel 0
         wait_for_condition 50 100 {
             [replconf_calls $primary] > $replconf_before
         } else {
