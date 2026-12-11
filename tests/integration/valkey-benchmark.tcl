@@ -689,6 +689,16 @@ tags {"benchmark network external:skip logreqres:skip"} {
                 assert_morethan $p50 50
                 assert_match {*% of arrivals queued for a connection*} $output
             }
+
+            test {benchmark: QPS sweep interpolates where the bound is crossed} {
+                # One connection running DEBUG SLEEP 0.01 serves at most ~100 rps.
+                # Step 1 (10 rps) stays unloaded (~10-30 ms p99); step 2 (310 rps)
+                # saturates and queues to ~2000 ms, crossing both bounds cleanly.
+                set cmd [valkeybenchmark $master_host $master_port "-c 1 --qps-sweep 10:310:300 --knee 100 --sweep-samples 15 --sweep-step-seconds 2 --latency-bound p99:3x,p99:500ms --csv DEBUG SLEEP 0.01"]
+                set output [common_bench_setup $cmd]
+                assert {[regexp {(?n)^"DEBUG SLEEP 0.01","p99 <= 3x unloaded","[0-9.]+","[0-9]+","interpolated"$} $output]}
+                assert {[regexp {(?n)^"DEBUG SLEEP 0.01","p99 <= 500 ms","500.000","[0-9]+","interpolated"$} $output]}
+            }
         }
 
         test {benchmark: open-loop request count stops cleanly} {
@@ -711,12 +721,52 @@ tags {"benchmark network external:skip logreqres:skip"} {
             assert_match {*requests per second, p50=*, queued=*%, backlog=*} $output
         }
 
+        test {benchmark: QPS sweep CSV curve and latency bounds} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 5 --qps-sweep 50:100:50 --knee 200 --sweep-samples 100 --sweep-step-seconds 1 --latency-bound p99:3x,p99.9:10s,p50:1us --csv INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*"test","step_pct","offered_rps","achieved_rps","samples","p50_latency_ms","p99_latency_ms","p999_latency_ms","max_latency_ms","queued_pct","backlog"*} $output
+            assert {[regexp {(?n)^"INCR counter","50","100"(,"[^"]*"){8}$} $output]}
+            assert {[regexp {(?n)^"INCR counter","100","200"(,"[^"]*"){8}$} $output]}
+            assert_match {*"test","bound","threshold_ms","bounded_rps","qualifier"*} $output
+            assert {[regexp {(?n)^"INCR counter","p99 <= 3x unloaded","[0-9.]+","[0-9]+","[a-z_]+"$} $output]}
+            assert {[regexp {(?n)^"INCR counter","p99.9 <= 10000 ms","10000.000","[0-9]+","above_highest_step"$} $output]}
+            assert {[regexp {(?n)^"INCR counter","p50 <= 0.001 ms","0.001","[0-9]+","below_lowest_step"$} $output]}
+            assert_no_match "*\r*" $output
+        }
+
+        test {benchmark: QPS sweep probes the knee when not given} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 5 --qps-sweep 10:20:10 --sweep-samples 100 --sweep-step-seconds 1 -t ping_mbulk"]
+            set output [common_bench_setup $cmd]
+            assert_match {*PING_MBULK: open-loop QPS sweep*knee estimate:*(closed-loop probe)*2 steps from 10% to 20%*p50_ms*p99_ms*p99.9_ms*Latency-bounded QPS*p99 <= 3x unloaded*p99.9 <= 3x unloaded*} $output
+        }
+
         test {benchmark: open-loop option validation} {
             foreach {opts err} {
                 {--open-loop -n 10} {*--open-loop requires --rps*}
                 {--open-loop --rps 10 -k 0} {*cannot be used with -k 0*}
                 {--open-loop --rps 10 -I} {*cannot be used with -k 0*}
                 {--open-loop --rps 10 --fuzz} {*cannot be used with -k 0*}
+            } {
+                set cmd [valkeybenchmark $master_host $master_port "$opts -t set"]
+                catch { exec {*}$cmd } error
+                assert_match $err $error
+            }
+        }
+
+        test {benchmark: QPS sweep option validation} {
+            foreach {opts err} {
+                {--qps-sweep 10:5:1} {*Invalid --qps-sweep*}
+                {--qps-sweep 10:110:0} {*Invalid --qps-sweep*}
+                {--qps-sweep 10:110:10 --latency-bound p99} {*Invalid --latency-bound*}
+                {--qps-sweep 10:110:10 --latency-bound p99:3y} {*Invalid --latency-bound*}
+                {--qps-sweep 10:110:10 -k 0} {*cannot be used with -k 0*}
+                {--qps-sweep 10:110:10 -n 100} {*cannot be used with -n, --duration or --rps*}
+                {--qps-sweep 10:110:10 --duration 5} {*cannot be used with -n, --duration or --rps*}
+                {--qps-sweep 10:110:10 --rps 100} {*cannot be used with -n, --duration or --rps*}
+                {--knee 1000} {*--knee requires --qps-sweep*}
+                {--latency-bound p99:3x} {*--latency-bound requires --qps-sweep*}
+                {--sweep-samples 1000} {*--sweep-samples requires --qps-sweep*}
+                {--sweep-step-seconds 2} {*--sweep-step-seconds requires --qps-sweep*}
             } {
                 set cmd [valkeybenchmark $master_host $master_port "$opts -t set"]
                 catch { exec {*}$cmd } error

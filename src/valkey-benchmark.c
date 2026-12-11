@@ -172,9 +172,16 @@ static struct config {
     int template_argc;
     sds *template_argv;
     int has_field_placeholders;
-    /* Open-loop load generation (--open-loop). */
+    /* Open-loop load generation (--open-loop) and QPS sweep (--qps-sweep). */
     int openloop;                       /* Arrivals follow a schedule, independent of replies. */
     struct openLoopScheduler *ol_sched; /* Scheduler of config.el when --threads is not used. */
+    int sweep;                          /* Run a throughput-latency sweep per benchmark. */
+    double sweep_start_pct;             /* First step, percent of the knee. */
+    double sweep_end_pct;               /* Last step, percent of the knee. */
+    double sweep_step_pct;              /* Step increment, percent of the knee. */
+    double sweep_knee;                  /* Estimated knee in requests/sec, 0 = probe it. */
+    long long sweep_samples;            /* Minimum latency samples per step. */
+    int sweep_step_seconds;             /* Minimum measured seconds per step. */
     int ol_arrival_size;                /* Commands per open-loop arrival (pipeline x sequence). */
 } config;
 
@@ -1441,6 +1448,14 @@ typedef struct openLoopStats {
 
 static openLoopStats ol_stats;
 
+/* Results of one run, kept by the QPS sweep. */
+typedef struct runResult {
+    double offered_rps;
+    double achieved_rps;
+    struct hdr_histogram *histogram; /* Owned copy of the run's latency histogram. */
+    openLoopStats ol;
+} runResult;
+
 static void showRPSReport(void) {
     if (config.rps_histogram && config.rps_histogram->total_count > 0) {
         const float target_rps = (float)config.rps;
@@ -1604,9 +1619,9 @@ static void collectOpenLoopStats(openLoopStats *r) {
     }
 }
 
-/* Benchmark a sequence of commands. The cmd is RESP encoded of length len and
- * seqlen is the number of commands included in cmd. */
-static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen) {
+/* Run one benchmark. If 'out' is non-NULL the results are stored there for the
+ * caller (which owns out->histogram) instead of being reported. */
+static void runBenchmarkSequence(const char *title, char *cmd, int len, int seqlen, runResult *out) {
     client c;
 
     config.title = title;
@@ -1656,11 +1671,21 @@ static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen)
 
     memset(&ol_stats, 0, sizeof(ol_stats));
     if (config.openloop) collectOpenLoopStats(&ol_stats);
-    showReport();
-    if (config.openloop && !config.quiet && !config.csv) {
-        printf("  open-loop: offered %d requests per second (poisson arrivals), latency measured from\n"
-               "  intended send time; %.2f%% of arrivals queued for a connection, backlog %lld\n",
-               config.rps, ol_stats.arrivals ? 100.0 * ol_stats.queued / ol_stats.arrivals : 0.0, ol_stats.backlog);
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->offered_rps = config.rps;
+        out->achieved_rps = config.totlatency > 0 ? config.requests_finished * 1000.0 / config.totlatency : 0;
+        out->ol = ol_stats;
+        hdr_init(CONFIG_LATENCY_HISTOGRAM_MIN_VALUE, CONFIG_LATENCY_HISTOGRAM_MAX_VALUE, config.precision,
+                 &out->histogram);
+        hdr_add(out->histogram, config.latency_histogram);
+    } else {
+        showReport();
+        if (config.openloop && !config.quiet && !config.csv) {
+            printf("  open-loop: offered %d requests per second (poisson arrivals), latency measured from\n"
+                   "  intended send time; %.2f%% of arrivals queued for a connection, backlog %lld\n",
+                   config.rps, ol_stats.arrivals ? 100.0 * ol_stats.queued / ol_stats.arrivals : 0.0, ol_stats.backlog);
+        }
     }
     freeAllClients();
     if (config.threads) freeBenchmarkThreads();
@@ -1672,6 +1697,260 @@ static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen)
     config.current_sec_latency_histogram = NULL;
     config.latency_histogram = NULL;
     config.rps_histogram = NULL;
+}
+
+/* QPS sweep.
+ *
+ * Tail percentiles jump around near the knee, so binary searching for the rate
+ * where p99 crosses a threshold gives a noisy answer. Instead, step the offered
+ * rate across the whole range, record the throughput-latency curve, and read
+ * the latency-bounded QPS off the curve by interpolation. */
+
+#define MAX_LATENCY_BOUNDS 16
+typedef struct latencyBound {
+    double percentile;
+    double value; /* Microseconds, or a multiple of the unloaded latency. */
+    int relative;
+} latencyBound;
+
+static latencyBound latency_bounds[MAX_LATENCY_BOUNDS];
+static int num_latency_bounds = 0;
+static const char *sweep_only_flag = NULL; /* Last sweep-only option given, if any. */
+
+/* Parse "p99:3x,p99.9:2ms,p50:250us". Returns 0 on success, -1 on error. */
+static int parseLatencyBounds(const char *spec) {
+    int count = 0, ret = 0;
+    sds *parts = sdssplitlen(spec, strlen(spec), ",", 1, &count);
+    num_latency_bounds = 0;
+    for (int j = 0; j < count && ret == 0; j++) {
+        latencyBound b = {0};
+        char *p = parts[j], *end;
+        if (num_latency_bounds == MAX_LATENCY_BOUNDS || (*p != 'p' && *p != 'P')) {
+            ret = -1;
+            break;
+        }
+        b.percentile = strtod(p + 1, &end);
+        if (end == p + 1 || *end != ':' || b.percentile <= 0 || b.percentile > 100) {
+            ret = -1;
+            break;
+        }
+        p = end + 1;
+        b.value = strtod(p, &end);
+        if (end == p || b.value <= 0) {
+            ret = -1;
+        } else if (!strcasecmp(end, "x")) {
+            b.relative = 1;
+        } else if (!strcasecmp(end, "us")) {
+        } else if (!strcasecmp(end, "ms")) {
+            b.value *= 1000;
+        } else if (!strcasecmp(end, "s")) {
+            b.value *= 1000000;
+        } else {
+            ret = -1;
+        }
+        if (ret == 0) latency_bounds[num_latency_bounds++] = b;
+    }
+    sdsfreesplitres(parts, count);
+    return ret;
+}
+
+static double histogramPercentileMs(struct hdr_histogram *h, double percentile) {
+    return h->total_count ? hdr_value_at_percentile(h, percentile) / 1000.0 : 0;
+}
+
+/* Find where the curve crosses each latency bound and print the bounded QPS.
+ *
+ * The x axis is achieved throughput. Before interpolating, latency is made
+ * non-decreasing (running max), so a lucky low tail at a higher rate cannot
+ * move the answer past a step that already violated the bound. Between the
+ * last step under the bound and the first step over it, interpolate linearly
+ * in log(latency), which follows the steep rise near the knee better than a
+ * straight line. */
+static void reportLatencyBounds(const char *title, runResult *res, int nsteps) {
+    for (int b = 0; b < num_latency_bounds; b++) {
+        latencyBound *lb = &latency_bounds[b];
+        double unloaded = histogramPercentileMs(res[0].histogram, lb->percentile);
+        double threshold = lb->relative ? lb->value * unloaded : lb->value / 1000.0;
+        double env = 0, xenv = 0, prev_x = 0, prev_y = 0, x = 0, bounded = 0;
+        const char *qualifier = "above_highest_step";
+        int found = -1;
+        for (int i = 0; i < nsteps; i++) {
+            double y = histogramPercentileMs(res[i].histogram, lb->percentile);
+            if (y > env) env = y;
+            /* Achieved throughput can flatten or dip once a step saturates,
+             * so keep it non-decreasing too. */
+            if (res[i].achieved_rps > xenv) xenv = res[i].achieved_rps;
+            x = xenv;
+            if (env > threshold) {
+                found = i;
+                break;
+            }
+            prev_x = xenv;
+            prev_y = env;
+        }
+        if (found < 0) {
+            bounded = xenv;
+        } else if (found == 0) {
+            bounded = x;
+            qualifier = "below_lowest_step";
+        } else {
+            double frac = (prev_y > 0) ? (log(threshold) - log(prev_y)) / (log(env) - log(prev_y))
+                                       : (threshold - prev_y) / (env - prev_y);
+            bounded = prev_x + (x - prev_x) * frac;
+            qualifier = "interpolated";
+        }
+
+        char desc[64];
+        if (lb->relative)
+            snprintf(desc, sizeof(desc), "p%g <= %gx unloaded", lb->percentile, lb->value);
+        else
+            snprintf(desc, sizeof(desc), "p%g <= %g ms", lb->percentile, lb->value / 1000.0);
+
+        if (config.csv) {
+            printf("\"%s\",\"%s\",\"%.3f\",\"%.0f\",\"%s\"\n", title, desc, threshold, bounded, qualifier);
+        } else if (config.quiet) {
+            printf("%s: %s%.0f requests per second at %s\n", title,
+                   found < 0 ? ">= " : (found == 0 ? "< " : ""), bounded, desc);
+        } else {
+            printf("  %-24s (%.3f ms): ", desc, threshold);
+            if (found < 0)
+                printf(">= %.0f rps (bound not reached; extend the sweep)\n", bounded);
+            else if (found == 0)
+                printf("< %.0f rps (bound exceeded at the lowest step; start lower)\n", bounded);
+            else
+                printf("%.0f rps (interpolated between steps at %.0f and %.0f rps)\n", bounded, prev_x, x);
+        }
+    }
+}
+
+static void qpsSweep(const char *title, char *cmd, int len, int seqlen) {
+    const int saved_rps = config.rps, saved_openloop = config.openloop;
+    const int saved_duration = config.duration, saved_warmup = config.warmup_duration;
+    const int warmup = config.warmup_duration > 0 ? config.warmup_duration : 1;
+    const int verbose = !config.csv && !config.quiet;
+    double knee = config.sweep_knee;
+
+    if (knee <= 0) {
+        /* No estimate given: probe the closed-loop saturation throughput with
+         * the configured clients and pipeline. */
+        runResult probe;
+        sds probe_title = sdscatprintf(sdsempty(), "%s [knee probe]", title);
+        config.openloop = 0;
+        config.rps = 0;
+        config.duration = config.sweep_step_seconds;
+        config.warmup_duration = warmup;
+        runBenchmarkSequence(probe_title, cmd, len, seqlen, &probe);
+        hdr_close(probe.histogram);
+        sdsfree(probe_title);
+        knee = probe.achieved_rps;
+        if (knee < 1) {
+            fprintf(stderr, "Knee probe measured no throughput; pass --knee.\n");
+            exit(1);
+        }
+        if (verbose) printf("%*s\r", config.last_printed_bytes, " ");
+    }
+
+    int nsteps = (int)floor((config.sweep_end_pct - config.sweep_start_pct) / config.sweep_step_pct + 1e-9) + 1;
+    runResult *res = zcalloc(sizeof(runResult) * nsteps);
+    double *pcts = zmalloc(sizeof(double) * nsteps);
+    int *durations = zmalloc(sizeof(int) * nsteps);
+    long long total_seconds = 0;
+    for (int i = 0; i < nsteps; i++) {
+        pcts[i] = config.sweep_start_pct + i * config.sweep_step_pct;
+        double rate = knee * pcts[i] / 100.0;
+        if (rate < 1) rate = 1;
+        /* Size each step for the sample target with a small margin, since
+         * achieved throughput can fall slightly short of offered. */
+        long long need = (long long)ceil(config.sweep_samples * 1.02 / rate);
+        durations[i] = need > config.sweep_step_seconds ? (int)need : config.sweep_step_seconds;
+        total_seconds += durations[i] + warmup;
+    }
+
+    if (verbose) {
+        printf("====== %s: open-loop QPS sweep ======\n", title);
+        printf("  knee estimate: %.0f requests per second%s\n", knee,
+               config.sweep_knee > 0 ? " (--knee)" : " (closed-loop probe)");
+        printf("  %d steps from %g%% to %g%%, poisson arrivals, %d clients, %d threads, pipeline %d\n", nsteps,
+               pcts[0], pcts[nsteps - 1], config.numclients,
+               config.num_threads, config.pipeline);
+        printf("  >= %lld samples and >= %d s per step, %d s warmup per step, ~%lld s total\n",
+               config.sweep_samples, config.sweep_step_seconds, warmup, total_seconds);
+        printf("  latency is measured from each request's intended send time\n\n");
+        printf("  %6s %12s %12s %10s %9s %9s %9s %9s %8s %9s\n", "step", "offered_rps", "achieved_rps", "samples",
+               "p50_ms", "p99_ms", "p99.9_ms", "max_ms", "queued", "backlog");
+        fflush(stdout);
+    } else if (config.csv) {
+        printf("\"test\",\"step_pct\",\"offered_rps\",\"achieved_rps\",\"samples\",\"p50_latency_ms\","
+               "\"p99_latency_ms\",\"p999_latency_ms\",\"max_latency_ms\",\"queued_pct\",\"backlog\"\n");
+    }
+
+    int low_samples = 0, saturated = 0;
+    for (int i = 0; i < nsteps; i++) {
+        double rate = knee * pcts[i] / 100.0;
+        sds step_title = sdscatprintf(sdsempty(), "%s [%g%%]", title, pcts[i]);
+        config.openloop = 1;
+        config.rps = rate < 1 ? 1 : (int)llround(rate);
+        config.duration = durations[i];
+        config.warmup_duration = warmup;
+        runBenchmarkSequence(step_title, cmd, len, seqlen, &res[i]);
+        sdsfree(step_title);
+
+        runResult *r = &res[i];
+        struct hdr_histogram *h = r->histogram;
+        double queued_pct = r->ol.arrivals ? 100.0 * r->ol.queued / r->ol.arrivals : 0;
+        int low = h->total_count < config.sweep_samples;
+        int sat = r->achieved_rps < 0.95 * r->offered_rps;
+        low_samples |= low;
+        saturated |= sat;
+        if (verbose) {
+            printf("%*s\r", config.last_printed_bytes, " ");
+            printf("  %5g%% %12.0f %12.0f %10lld %9.3f %9.3f %9.3f %9.3f %7.2f%% %9lld%s%s\n", pcts[i],
+                   r->offered_rps, r->achieved_rps, (long long)h->total_count, histogramPercentileMs(h, 50.0),
+                   histogramPercentileMs(h, 99.0), histogramPercentileMs(h, 99.9), hdr_max(h) / 1000.0,
+                   queued_pct, r->ol.backlog, sat ? " saturated" : "", low ? " low-samples" : "");
+            fflush(stdout);
+        } else if (config.csv) {
+            printf("\"%s\",\"%g\",\"%.0f\",\"%.0f\",\"%lld\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.2f\",\"%lld\"\n",
+                   title, pcts[i], r->offered_rps, r->achieved_rps, (long long)h->total_count,
+                   histogramPercentileMs(h, 50.0), histogramPercentileMs(h, 99.0), histogramPercentileMs(h, 99.9),
+                   hdr_max(h) / 1000.0, queued_pct, r->ol.backlog);
+        }
+    }
+
+    if (verbose) {
+        printf("\n");
+        if (saturated)
+            printf("  saturated: achieved < 95%% of offered. Requests still queued at the end (backlog)\n"
+                   "  are missing from the histogram, so the tail at those steps is understated.\n");
+        if (low_samples)
+            printf("  low-samples: fewer than %lld samples; tail percentiles at that step are noisy.\n",
+                   config.sweep_samples);
+        printf("  queued: arrivals that found every connection busy; their wait counts as latency.\n"
+               "  If it is high well below the knee, -c may be limiting the load: raise it.\n\n");
+        printf("Latency-bounded QPS (unloaded = lowest step):\n");
+    } else if (config.csv) {
+        printf("\"test\",\"bound\",\"threshold_ms\",\"bounded_rps\",\"qualifier\"\n");
+    }
+    reportLatencyBounds(title, res, nsteps);
+    if (verbose) printf("\n");
+
+    for (int i = 0; i < nsteps; i++) hdr_close(res[i].histogram);
+    zfree(res);
+    zfree(pcts);
+    zfree(durations);
+    config.rps = saved_rps;
+    config.openloop = saved_openloop;
+    config.duration = saved_duration;
+    config.warmup_duration = saved_warmup;
+}
+
+/* Benchmark a sequence of commands. The cmd is RESP encoded of length len and
+ * seqlen is the number of commands included in cmd. */
+static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen) {
+    if (config.sweep)
+        qpsSweep(title, cmd, len, seqlen);
+    else
+        runBenchmarkSequence(title, cmd, len, seqlen, NULL);
 }
 
 /* Benchmark a single RESP-encoded command of length len. */
@@ -2120,6 +2399,45 @@ int parseOptions(int argc, char **argv) {
             config.rps = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--open-loop")) {
             config.openloop = 1;
+        } else if (!strcmp(argv[i], "--qps-sweep")) {
+            if (lastarg) goto invalid;
+            i++;
+            if (sscanf(argv[i], "%lf:%lf:%lf", &config.sweep_start_pct, &config.sweep_end_pct,
+                       &config.sweep_step_pct) != 3 ||
+                config.sweep_start_pct <= 0 || config.sweep_step_pct <= 0 ||
+                config.sweep_end_pct < config.sweep_start_pct ||
+                (config.sweep_end_pct - config.sweep_start_pct) / config.sweep_step_pct > 1000) {
+                fprintf(stderr, "Invalid --qps-sweep '%s': expected <start>:<end>:<step> in percent of the knee, "
+                                "e.g. 10:110:10.\n",
+                        argv[i]);
+                exit(1);
+            }
+            config.sweep = 1;
+        } else if (!strcmp(argv[i], "--knee")) {
+            if (lastarg) goto invalid;
+            sweep_only_flag = argv[i];
+            config.sweep_knee = atof(argv[++i]);
+            if (config.sweep_knee <= 0) goto invalid;
+        } else if (!strcmp(argv[i], "--sweep-samples")) {
+            if (lastarg) goto invalid;
+            sweep_only_flag = argv[i];
+            config.sweep_samples = atoll(argv[++i]);
+            if (config.sweep_samples <= 0) goto invalid;
+        } else if (!strcmp(argv[i], "--sweep-step-seconds")) {
+            if (lastarg) goto invalid;
+            sweep_only_flag = argv[i];
+            config.sweep_step_seconds = atoi(argv[++i]);
+            if (config.sweep_step_seconds <= 0) goto invalid;
+        } else if (!strcmp(argv[i], "--latency-bound")) {
+            if (lastarg) goto invalid;
+            sweep_only_flag = argv[i];
+            i++;
+            if (parseLatencyBounds(argv[i]) != 0) {
+                fprintf(stderr, "Invalid --latency-bound '%s': expected p<percentile>:<value><x|us|ms|s>[,...], "
+                                "e.g. p99:3x,p99.9:2ms.\n",
+                        argv[i]);
+                exit(1);
+            }
         } else if (!strcmp(argv[i], "-u") && !lastarg) {
             parseUri(argv[++i], "valkey-benchmark", &config.conn_info, &config.tls);
             if (config.conn_info.hostport < 0 || config.conn_info.hostport > 65535) {
@@ -2473,7 +2791,24 @@ usage:
         "                    To time arrivals to the microsecond, each event loop busy-\n"
         "                    polls (100% of a core) whenever the next arrival is under\n"
         "                    2 ms away, i.e. above ~500 rps per thread. Avoid running\n"
-        "                    it on the server's cores, or the spinning skews results.\n",
+        "                    it on the server's cores, or the spinning skews results.\n"
+        " --qps-sweep <start>:<end>:<step>\n"
+        "                    For each test, step the open-loop offered rate from start%\n"
+        "                    to end% of the knee (e.g. 10:110:10), print p50/p99/p99.9 at\n"
+        "                    each step, and report the latency-bounded QPS interpolated\n"
+        "                    from the curve. The lowest step is the unloaded baseline.\n"
+        " --knee <rps>       Estimated knee for --qps-sweep. Default: probe the closed-\n"
+        "                    loop saturation throughput first.\n"
+        " --latency-bound <p<pct>:<value><x|us|ms|s>>[,...]\n"
+        "                    Bounds for --qps-sweep. 'x' is relative to the unloaded\n"
+        "                    latency at the same percentile and carries over between\n"
+        "                    network setups; absolute bounds are dominated by RTT.\n"
+        "                    Default: p99:3x,p99.9:3x.\n"
+        " --sweep-samples <n> Minimum latency samples per step; steps run longer at low\n"
+        "                    rates to reach it. Default: 200000.\n"
+        " --sweep-step-seconds <s>\n"
+        "                    Minimum measured seconds per step (default 5). --warmup sets\n"
+        "                    the warmup per step (default 1).\n",
         tls_usage,
         rdma_usage,
         " --mptcp            Enable an MPTCP connection.\n"
@@ -2728,9 +3063,18 @@ int main(int argc, char **argv) {
     config.has_field_placeholders = 0;
     config.openloop = 0;
     config.ol_sched = NULL;
+    config.sweep = 0;
+    config.sweep_knee = 0;
+    config.sweep_samples = 200000;
+    config.sweep_step_seconds = 5;
     resetPlaceholders();
 
     i = parseOptions(argc, argv);
+    if (config.sweep && (config.requests > 0 || config.duration > 0 || config.rps > 0)) {
+        fprintf(stderr, "Option --qps-sweep sets the rate and length of each step itself; it cannot be used with "
+                        "-n, --duration or --rps (use --knee, --sweep-samples and --sweep-step-seconds).\n");
+        exit(1);
+    }
     argc -= i;
     argv += i;
 
@@ -2786,14 +3130,19 @@ int main(int argc, char **argv) {
         exit(1);
     }
 
-    if (config.openloop && config.rps <= 0) {
+    if (config.openloop && !config.sweep && config.rps <= 0) {
         fprintf(stderr, "Option --open-loop requires --rps.\n");
         exit(1);
     }
-    if (config.openloop && (!config.keepalive || config.idlemode || config.fuzz_mode)) {
-        fprintf(stderr, "Option --open-loop cannot be used with -k 0, -I or --fuzz.\n");
+    if ((config.openloop || config.sweep) && (!config.keepalive || config.idlemode || config.fuzz_mode)) {
+        fprintf(stderr, "Options --open-loop and --qps-sweep cannot be used with -k 0, -I or --fuzz.\n");
         exit(1);
     }
+    if (sweep_only_flag && !config.sweep) {
+        fprintf(stderr, "Option %s requires --qps-sweep.\n", sweep_only_flag);
+        exit(1);
+    }
+    if (config.sweep && num_latency_bounds == 0) parseLatencyBounds("p99:3x,p99.9:3x");
 
     /* Parse and validate the command sequence given in the remaining arguments
      * before connecting, so a malformed invocation is reported up front without
@@ -2971,7 +3320,7 @@ int main(int argc, char **argv) {
             aeMain(config.el);
         /* and will wait for every */
     }
-    if (config.csv) {
+    if (config.csv && !config.sweep) {
         printf("\"test\",\"rps\",\"avg_latency_ms\",\"min_latency_ms\",\"p50_latency_ms\",\"p95_latency_ms\",\"p99_"
                "latency_ms\",\"p999_latency_ms\",\"max_latency_ms\"%s\n",
                config.openloop ? ",\"queued_pct\",\"backlog\"" : "");
