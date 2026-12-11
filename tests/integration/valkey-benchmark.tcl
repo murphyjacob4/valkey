@@ -645,6 +645,124 @@ tags {"benchmark network external:skip logreqres:skip"} {
             default_set_get_checks
         }
 
+        tags {"valgrind:skip"} {
+            test {benchmark: open-loop rate is independent of clients} {
+                # Measure unthrottled closed-loop throughput first so the check
+                # proves open-loop actually caps the rate rather than relying
+                # on a fixed host speed.
+                set cmd [valkeybenchmark $master_host $master_port "-c 5 --duration 1 INCR counter"]
+                common_bench_setup $cmd
+                set closed_1s [r get counter]
+
+                foreach opts {{-c 5} {-c 4 --threads 2}} {
+                    set cmd [valkeybenchmark $master_host $master_port "$opts --rps 200 --open-loop --duration 2 INCR counter"]
+                    set output [common_bench_setup $cmd]
+                    assert_match {*open-loop: offered 200 requests per second (poisson arrivals)*} $output
+                    # Expected ~400 requests over 2 seconds; wide bounds
+                    # tolerate host stalls while still catching a broken rate
+                    # limiter.
+                    set calls [r get counter]
+                    assert_range $calls 50 700
+                    if {$closed_1s > 1000} {
+                        assert_lessthan $calls $closed_1s
+                    }
+                }
+            }
+
+            test {benchmark: open-loop pipelined rate counts commands} {
+                set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 4 --rps 400 --open-loop --duration 2 INCR counter"]
+                set output [common_bench_setup $cmd]
+                assert_match {*(poisson arrivals)*} $output
+                # Expected ~800 commands (200 batches/s); if --rps counted
+                # batches instead of commands this would send ~3200.
+                assert_range [r get counter] 150 1400
+            }
+
+            test {benchmark: open-loop counts the wait for a busy connection} {
+                # One connection serves at most ~100 DEBUG SLEEP 0.01 per second.
+                # Offering 200 per second makes arrivals queue for it, and that
+                # wait is part of their latency, so p50 is far above 10 ms. A
+                # closed loop would report ~10 ms here.
+                set cmd [valkeybenchmark $master_host $master_port "-c 1 --rps 200 --open-loop --duration 2 DEBUG SLEEP 0.01"]
+                set output [common_bench_setup $cmd]
+                assert {[regexp {avg +min +p50[^\n]*\n +[0-9.]+ +[0-9.]+ +([0-9.]+)} $output -> p50]}
+                assert_morethan $p50 50
+                assert_match {*% of arrivals queued for a connection*} $output
+            }
+
+            test {benchmark: QPS sweep interpolates where the bound is crossed} {
+                # One connection running DEBUG SLEEP 0.01 serves at most ~100 rps.
+                # Step 1 (10 rps) stays unloaded (~10-30 ms p99); step 2 (310 rps)
+                # saturates and queues to ~2000 ms, crossing both bounds cleanly.
+                set cmd [valkeybenchmark $master_host $master_port "-c 1 --qps-sweep 10:310:300 --knee 100 --sweep-samples 15 --sweep-step-seconds 2 --latency-bound p99:3x,p99:500ms --csv DEBUG SLEEP 0.01"]
+                set output [common_bench_setup $cmd]
+                assert {[regexp {(?n)^"DEBUG SLEEP 0.01","p99 <= 3x unloaded","[0-9.]+","[0-9]+","interpolated"$} $output]}
+                assert {[regexp {(?n)^"DEBUG SLEEP 0.01","p99 <= 500 ms","500.000","[0-9]+","interpolated"$} $output]}
+            }
+        }
+
+        test {benchmark: open-loop request count stops cleanly} {
+            foreach opts {{-c 5} {-c 4 --threads 2} {-c 5 -P 4}} {
+                set cmd [valkeybenchmark $master_host $master_port "$opts --rps 4000 --open-loop -n 1000 INCR counter"]
+                set output [common_bench_setup $cmd]
+                # Arrivals left over once all -n requests are issued are not backlog.
+                assert_match {*backlog 0*} $output
+                assert_range [r get counter] 1000 1100
+            }
+        }
+
+        test {benchmark: open-loop CSV and quiet output include queued and backlog} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 --rps 500 --open-loop -n 50 --csv INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*"max_latency_ms","queued_pct","backlog"*} $output
+            assert {[regexp {(?n)^"INCR counter"(,"[^"]*"){10}$} $output]}
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 --rps 500 --open-loop -n 50 -q INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*requests per second, p50=*, queued=*%, backlog=*} $output
+        }
+
+        test {benchmark: QPS sweep CSV curve and latency bounds} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 5 --qps-sweep 50:100:50 --knee 200 --sweep-samples 100 --sweep-step-seconds 1 --latency-bound p99:3x,p99.9:10s,p50:1us --csv INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*"test","step_pct","offered_rps","achieved_rps","samples","p50_latency_ms","p99_latency_ms","p999_latency_ms","max_latency_ms","queued_pct","backlog"*} $output
+            assert {[regexp {(?n)^"INCR counter","50","100"(,"[^"]*"){8}$} $output]}
+            assert {[regexp {(?n)^"INCR counter","100","200"(,"[^"]*"){8}$} $output]}
+            assert_match {*"test","bound","threshold_ms","bounded_rps","qualifier"*} $output
+            assert {[regexp {(?n)^"INCR counter","p99 <= 3x unloaded","[0-9.]+","[0-9]+","[a-z_]+"$} $output]}
+            assert {[regexp {(?n)^"INCR counter","p99.9 <= 10000 ms","10000.000","[0-9]+","above_highest_step"$} $output]}
+            assert {[regexp {(?n)^"INCR counter","p50 <= 0.001 ms","0.001","[0-9]+","below_lowest_step"$} $output]}
+            assert_no_match "*\r*" $output
+        }
+
+        test {benchmark: QPS sweep probes the knee when not given} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 5 --qps-sweep 10:20:10 --sweep-samples 100 --sweep-step-seconds 1 -t ping_mbulk"]
+            set output [common_bench_setup $cmd]
+            assert_match {*PING_MBULK: open-loop QPS sweep*knee estimate:*(closed-loop probe)*2 steps from 10% to 20%*p50_ms*p99_ms*p99.9_ms*Latency-bounded QPS*p99 <= 3x unloaded*p99.9 <= 3x unloaded*} $output
+        }
+
+        test {benchmark: open-loop and sweep option validation} {
+            foreach {opts err} {
+                {--open-loop -n 10} {*--open-loop requires --rps*}
+                {--qps-sweep 10:5:1} {*Invalid --qps-sweep*}
+                {--qps-sweep 10:110:0} {*Invalid --qps-sweep*}
+                {--qps-sweep 10:110:10 --latency-bound p99} {*Invalid --latency-bound*}
+                {--qps-sweep 10:110:10 --latency-bound p99:3y} {*Invalid --latency-bound*}
+                {--qps-sweep 10:110:10 -k 0} {*cannot be used with -k 0*}
+                {--qps-sweep 10:110:10 -n 100} {*cannot be used with -n, --duration or --rps*}
+                {--qps-sweep 10:110:10 --duration 5} {*cannot be used with -n, --duration or --rps*}
+                {--qps-sweep 10:110:10 --rps 100} {*cannot be used with -n, --duration or --rps*}
+                {--knee 1000} {*--knee requires --qps-sweep*}
+                {--latency-bound p99:3x} {*--latency-bound requires --qps-sweep*}
+                {--sweep-samples 1000} {*--sweep-samples requires --qps-sweep*}
+                {--sweep-step-seconds 2} {*--sweep-step-seconds requires --qps-sweep*}
+                {--arrival poisson --rps 10 --open-loop} {*Invalid option*}
+            } {
+                set cmd [valkeybenchmark $master_host $master_port "$opts -t set"]
+                catch { exec {*}$cmd } error
+                assert_match $err $error
+            }
+        }
+
         # tls specific tests
         if {$::tls} {
             set tls_groups_supported 0
